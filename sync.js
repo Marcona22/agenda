@@ -1,0 +1,353 @@
+// sync.js — Supabase adapter for Agenda.
+// Owns: authentication (email OTP), local cache, offline write queue,
+// incremental download, Realtime subscription and the sync status line.
+// The UI (app.js) talks to it only through the hooks passed to init()
+// and the exported functions below.
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
+
+const BATCH = 200;   // rows per upsert
+const PAGE = 1000;   // rows per download page (PostgREST default max)
+const MARGIN = 60e3; // re-read the last minute on every incremental pull
+
+let sb = null, hooks = null, user = null, channel = null;
+let pending = {};          // task id -> row waiting to be uploaded
+let pendingProfile = null; // profile row waiting to be uploaded
+let stamps = {};           // task id -> updated_at (ms) of the version we hold
+let profileStamp = 0;
+let since = null;          // highest server synced_at already downloaded
+let flushing = false, again = false, lastError = null, pulled = false;
+let retryTimer = null, retryDelay = 2000, flushTimer = null, cacheTimer = null;
+let pulling = null, idleWaiters = [];
+
+/* ---------- helpers ---------- */
+const iso = ms => new Date(ms).toISOString();
+// Postgres returns microseconds; trim to milliseconds so every browser parses it.
+const toMs = s => (s ? Date.parse(String(s).replace(/(\.\d{3})\d+/, '$1')) || 0 : 0);
+const readJSON = k => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } };
+const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
+const key = s => `agenda:${user.id}:${s}`;
+const isDataError = e => !!(e && typeof e.code === 'string' && /^(22|23)/.test(e.code));
+const pendingCount = () => Object.keys(pending).length + (pendingProfile ? 1 : 0);
+
+function toRow(id, t, u, deleted) {
+  t = t || {};
+  return {
+    user_id: user.id, id,
+    title: t.t || '', area_id: t.a || '',
+    due_date: t.d || null, due_time: t.tm || null,
+    priority: t.pr || 0, status: t.s || 'todo', waiting_for: t.wf || '',
+    estimate_min: t.est || 0, recurrence: t.r || '',
+    checklist: Array.isArray(t.sub) ? t.sub : [], notes: t.n || '',
+    done: !!t.done, done_at: t.done && t.dt ? iso(t.dt) : null,
+    created_at: iso(t.c || u), updated_at: iso(u),
+    deleted_at: deleted ? iso(u) : null,
+  };
+}
+function fromRow(r) {
+  return {
+    t: r.title, a: r.area_id, d: r.due_date || '', tm: (r.due_time || '').slice(0, 5),
+    pr: r.priority, s: r.status, wf: r.waiting_for, est: r.estimate_min, r: r.recurrence,
+    sub: r.checklist, n: r.notes, done: r.done,
+    dt: r.done_at ? toMs(r.done_at) : null, c: r.created_at ? toMs(r.created_at) : 0,
+  };
+}
+
+/* ---------- persistence ---------- */
+function saveQueue() { if (user) writeJSON(key('queue'), { pending, pendingProfile }); }
+function saveCache() {
+  clearTimeout(cacheTimer); cacheTimer = null;
+  if (!user) return;
+  const s = hooks.snapshot();
+  if (!writeJSON(key('cache'), { ...s, stamps, profileStamp, since })) hooks.notify('Memoria locale piena: la copia offline non è aggiornata.');
+}
+function saveCacheSoon() { if (!cacheTimer) cacheTimer = setTimeout(saveCache, 400); }
+addEventListener('pagehide', () => { if (cacheTimer) saveCache(); });
+
+/* ---------- status line ---------- */
+function status() {
+  if (!user) return;
+  const n = pendingCount();
+  let msg, cls = '';
+  if (!navigator.onLine) { msg = n ? `Offline – modifiche in attesa (${n})` : 'Offline'; cls = 'warn'; }
+  else if (lastError) { msg = 'Errore di sincronizzazione' + (n ? ` (${n} in attesa)` : ''); cls = 'warn'; }
+  else if (n) msg = `Sincronizzazione… (${n})`;
+  else if (!pulled) msg = 'Collegamento…';
+  else { msg = 'Sincronizzata'; cls = 'ok'; }
+  hooks.status(msg, cls, n);
+}
+
+/* ---------- incoming data ---------- */
+function applyRows(rows) {
+  let changed = false;
+  for (const r of rows) {
+    if (!r || typeof r.id !== 'string') continue;
+    const u = toMs(r.updated_at), p = pending[r.id];
+    if (p) {
+      if (toMs(p.updated_at) > u) continue;   // our newer edit is still on its way
+      delete pending[r.id];                    // server already has this or something newer
+    }
+    if ((stamps[r.id] || 0) > u) continue;     // older than what we show
+    stamps[r.id] = u;
+    hooks.applyTask(r.id, r.deleted_at ? null : fromRow(r));
+    changed = true;
+  }
+  if (changed) { saveQueue(); saveCacheSoon(); hooks.changed(); }
+  status();
+}
+function applyProfileRow(r) {
+  if (!r) return;
+  const u = toMs(r.updated_at);
+  if (pendingProfile) {
+    if (toMs(pendingProfile.updated_at) > u) return;
+    pendingProfile = null; saveQueue();
+  }
+  if (profileStamp > u) return;
+  profileStamp = u;
+  hooks.applyProfile({ areas: r.areas, cap: r.cap });
+  saveCacheSoon(); hooks.changed(); status();
+}
+
+/* ---------- download ---------- */
+function pull() {
+  if (!pulling) pulling = doPull().finally(() => { pulling = null; });
+  return pulling;
+}
+async function doPull() {
+  if (!user || !navigator.onLine) return;
+  const uid = user.id;
+  try {
+    const { data: prof, error: pe } = await sb.from('profiles').select('*').eq('user_id', uid).maybeSingle();
+    if (pe) throw pe;
+    if (!user || user.id !== uid) return;
+    if (prof) applyProfileRow(prof);
+    else if (!pendingProfile) hooks.initProfile();
+
+    const full = !since;
+    let from = full ? null : iso(toMs(since) - MARGIN), max = since, prevFrom;
+    for (;;) {
+      let q = sb.from('tasks').select('*').eq('user_id', uid)
+        .order('synced_at', { ascending: true }).order('id', { ascending: true }).limit(PAGE);
+      if (from) q = q.gte('synced_at', from);
+      if (full) q = q.is('deleted_at', null);
+      const { data, error } = await q;
+      if (error) throw error;
+      if (!user || user.id !== uid) return;
+      applyRows(data);
+      if (data.length) {
+        const last = data[data.length - 1].synced_at;
+        if (!max || toMs(last) > toMs(max)) max = last;
+      }
+      if (data.length < PAGE) break;
+      prevFrom = from; from = data[data.length - 1].synced_at;
+      if (from === prevFrom) break; // safety: never loop on a page of identical timestamps
+    }
+    since = max; pulled = true;
+    if (lastError && lastError.where === 'pull') lastError = null;
+    saveCacheSoon();
+  } catch (e) {
+    lastError = Object.assign(e || {}, { where: 'pull' });
+    console.warn('Agenda: download non riuscito', e && e.message);
+  }
+  status();
+}
+async function refetch(ids) {
+  const { data, error } = await sb.from('tasks').select('*').eq('user_id', user.id).in('id', ids);
+  if (!error && data) {
+    for (const r of data) stamps[r.id] = 0; // the server's version wins: show it
+    applyRows(data);
+  }
+}
+
+/* ---------- upload ---------- */
+function flushSoon(ms = 250) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, ms); }
+function retryLater() {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(flush, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 60e3);
+}
+async function upload(batch) {
+  const { data, error } = await sb.from('tasks')
+    .upsert(batch, { onConflict: 'user_id,id' }).select('id');
+  if (error) {
+    if (!isDataError(error)) throw error;
+    if (batch.length > 1) { for (const r of batch) await upload([r]); return; }
+    // A single row the database refuses: drop it so it cannot block the queue forever.
+    if (pending[batch[0].id] === batch[0]) delete pending[batch[0].id];
+    saveQueue();
+    hooks.notify('Un’attività non è stata salvata: dati non validi.');
+    console.warn('Agenda: riga rifiutata', error.message);
+    return;
+  }
+  const got = new Set((data || []).map(r => r.id)), stale = [];
+  for (const r of batch) {
+    if (pending[r.id] === r) delete pending[r.id];
+    if (!got.has(r.id)) stale.push(r.id); // ignored by last-writer-wins: someone was newer
+  }
+  saveQueue();
+  if (stale.length) await refetch(stale);
+}
+async function flush() {
+  clearTimeout(flushTimer); flushTimer = null;
+  if (!user) return;
+  if (flushing) { again = true; return; }
+  if (!navigator.onLine || !pendingCount()) { status(); settleIdle(); return; }
+  flushing = true; status();
+  const uid = user.id;
+  try {
+    if (pendingProfile) {
+      const p = pendingProfile;
+      const { data, error } = await sb.from('profiles').upsert(p, { onConflict: 'user_id' }).select('user_id, areas, cap, updated_at');
+      if (error) throw error;
+      if (!user || user.id !== uid) return;
+      if (pendingProfile === p) pendingProfile = null;
+      saveQueue();
+      if (!data || !data.length) { // stale: fetch the newer profile
+        const r = await sb.from('profiles').select('*').eq('user_id', uid).maybeSingle();
+        if (r.data) { profileStamp = 0; applyProfileRow(r.data); }
+      }
+    }
+    for (;;) {
+      if (!user || user.id !== uid) return;
+      const batch = Object.values(pending).slice(0, BATCH);
+      if (!batch.length) break;
+      await upload(batch);
+      status();
+    }
+    if (lastError && lastError.where !== 'pull') lastError = null;
+    retryDelay = 2000;
+  } catch (e) {
+    lastError = Object.assign(e || {}, { where: 'push' });
+    console.warn('Agenda: invio non riuscito', e && e.message);
+    if (e && (e.status === 401 || e.code === 'PGRST301' || e.code === 'PGRST303')) {
+      const { data } = await sb.auth.getSession().catch(() => ({ data: {} }));
+      if (!data || !data.session) { hooks.needLogin(); return; }
+    }
+    retryLater();
+  } finally {
+    flushing = false; status();
+    if (again) { again = false; flush(); } else settleIdle();
+  }
+}
+function settleIdle() {
+  if (flushing || (navigator.onLine && pendingCount() && !lastError)) return;
+  const w = idleWaiters; idleWaiters = [];
+  w.forEach(f => f({ left: pendingCount(), error: lastError }));
+}
+const whenIdle = () => new Promise(res => { idleWaiters.push(res); settleIdle(); });
+
+/* ---------- realtime ---------- */
+function subscribe() {
+  if (channel || !user) return;
+  const uid = user.id;
+  channel = sb.channel('agenda-' + uid)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks', filter: 'user_id=eq.' + uid },
+      p => { if (p.new && p.new.id && user && user.id === uid) applyRows([p.new]); })
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'profiles', filter: 'user_id=eq.' + uid },
+      p => { if (p.new && p.new.user_id && user && user.id === uid) applyProfileRow(p.new); })
+    .subscribe(st => { if (st === 'SUBSCRIBED') pull(); });
+}
+function unsubscribe() { if (channel) { sb.removeChannel(channel); channel = null; } }
+
+/* ---------- lifecycle ---------- */
+function begin(u) {
+  user = { id: u.id, email: u.email || '' };
+  writeJSON('agenda:last-user', user);
+  const c = readJSON(key('cache')), q = readJSON(key('queue'));
+  pending = (q && q.pending) || {}; pendingProfile = (q && q.pendingProfile) || null;
+  stamps = (c && c.stamps) || {}; profileStamp = (c && c.profileStamp) || 0; since = (c && c.since) || null;
+  lastError = null; pulled = false; retryDelay = 2000;
+  hooks.load(c ? { areas: c.areas, cap: c.cap, tasks: c.tasks } : null);
+  status();
+  if (navigator.onLine) { subscribe(); pull().then(flush); }
+  return user;
+}
+function end() {
+  unsubscribe();
+  [retryTimer, flushTimer, cacheTimer].forEach(clearTimeout);
+  retryTimer = flushTimer = cacheTimer = null;
+  user = null; pending = {}; pendingProfile = null; stamps = {}; profileStamp = 0; since = null;
+  lastError = null; pulled = false;
+}
+
+addEventListener('online', () => { if (!user) return; retryDelay = 2000; lastError = null; subscribe(); flush(); pull(); });
+addEventListener('offline', status);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { if (cacheTimer) saveCache(); return; }
+  if (user && navigator.onLine) { subscribe(); pull(); flush(); }
+});
+
+/* ---------- public API ---------- */
+
+// Returns the signed-in user, or null when the login screen is needed.
+export async function init(cfg, h) {
+  hooks = h;
+  sb = createClient(cfg.SUPABASE_URL, cfg.SUPABASE_KEY, {
+    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'agenda-auth' },
+  });
+  sb.auth.onAuthStateChange(ev => {
+    if (ev === 'SIGNED_OUT' && user) { end(); hooks.needLogin(); }
+  });
+  let session = null;
+  try { ({ data: { session } } = await sb.auth.getSession()); } catch (e) { session = null; }
+  if (session && session.user) return begin(session.user);
+  // Offline start with a session we cannot refresh right now: open the cached data.
+  const last = readJSON('agenda:last-user');
+  if (last && last.id && !navigator.onLine && localStorage.getItem('agenda-auth')) return begin(last);
+  return null;
+}
+
+export async function sendCode(email) {
+  const { error } = await sb.auth.signInWithOtp({ email, options: { shouldCreateUser: true } });
+  if (error) throw error;
+}
+
+export async function verifyCode(email, token) {
+  const { data, error } = await sb.auth.verifyOtp({ email, token, type: 'email' });
+  if (error) throw error;
+  if (!data || !data.user) throw new Error('Accesso non riuscito');
+  if (user && user.id !== data.user.id) end();
+  return user && user.id === data.user.id ? (pull().then(flush), user) : begin(data.user);
+}
+
+// Signs out this device only; other devices stay signed in. Local copy is removed.
+export async function signOut() {
+  const id = user && user.id;
+  end();
+  try { await sb.auth.signOut({ scope: 'local' }); } catch (e) { /* offline: local session is cleared anyway */ }
+  if (id) { localStorage.removeItem(`agenda:${id}:cache`); localStorage.removeItem(`agenda:${id}:queue`); }
+  localStorage.removeItem('agenda:last-user');
+}
+
+export function saveTask(id, obj, prev) {
+  if (!user) return;
+  const now = Math.max(Date.now(), (stamps[id] || 0) + 1);
+  stamps[id] = now;
+  pending[id] = toRow(id, obj || prev, now, !obj);
+  saveQueue(); saveCacheSoon(); status(); flushSoon();
+}
+
+export function saveProfile(areas, cap) {
+  if (!user) return;
+  const now = Math.max(Date.now(), profileStamp + 1);
+  profileStamp = now;
+  pendingProfile = { user_id: user.id, areas, cap, updated_at: iso(now) };
+  saveQueue(); saveCacheSoon(); status(); flushSoon();
+}
+
+// Queues many tasks at once (backup import) and resolves when the upload settles.
+export async function importTasks(entries) {
+  if (!user) return { left: entries.length, error: new Error('not signed in') };
+  for (const [id, obj] of entries) {
+    const now = Math.max(Date.now(), (stamps[id] || 0) + 1);
+    stamps[id] = now;
+    pending[id] = toRow(id, obj, now, false);
+  }
+  saveQueue(); saveCache(); status();
+  const done = whenIdle();
+  flush();
+  return done;
+}
+
+export function syncNow() { if (!user) return; lastError = null; retryDelay = 2000; subscribe(); flush(); pull(); }
+export const currentUser = () => user;
+export const queued = () => pendingCount();

@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Agenda">
+<meta name="theme-color" content="#f3f3f0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">
+<title>Agenda</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body data-state="boot">
+
+<div class="login" id="login">
+  <form class="lcard" id="lform" autocomplete="on" novalidate>
+    <div class="brand"><i></i>Agenda</div>
+    <h1 class="lh" id="lh">Accedi</h1>
+    <p class="note" id="lmsg">Ti mando un codice via email. Niente password.</p>
+    <label id="lemail-l">Email<input id="lemail" type="email" autocomplete="email" inputmode="email" autocapitalize="off" spellcheck="false" required></label>
+    <label id="lcode-l" hidden>Codice ricevuto<input id="lcode" class="lcode" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]*" maxlength="10"></label>
+    <button class="btn go" id="lgo" type="submit">Invia codice</button>
+    <button class="btn" id="lback" type="button" hidden>Usa un'altra email o rimanda il codice</button>
+    <p class="lerr" id="lerr" role="alert"></p>
+  </form>
+</div>
+
+<div class="app">
+<aside class="side" aria-label="Navigazione">
+  <div class="brand"><i></i>Agenda</div>
+  <nav class="nav" id="nav"></nav>
+  <div><h4>Aree</h4><div class="alist" id="alist"></div></div>
+  <div class="keys"><kbd>N</kbd> nuova · <kbd>/</kbd> cerca · <kbd>1</kbd>–<kbd>7</kbd> viste</div>
+</aside>
+<div class="main">
+  <header class="top">
+    <div><h1 id="vt">Oggi</h1><div class="sub"><span id="vd"></span><span class="sync" id="sync" role="status"><i></i><span>Collegamento…</span></span></div></div>
+    <input class="search" id="search" type="search" placeholder="Cerca attività, note, persone…" aria-label="Cerca">
+  </header>
+  <div class="kpis" id="kpis"></div>
+  <form class="add" id="add" autocomplete="off">
+    <input id="q" placeholder="Nuova attività… es. Inviare preventivo ven 15:00 #lavoro 30m !" aria-label="Nuova attività" maxlength="300">
+    <div class="row">
+      <select id="qa" aria-label="Area"></select>
+      <input id="qd" type="date" aria-label="Data">
+      <select id="qp" aria-label="Priorità"><option value="0">Priorità</option><option value="1">Bassa</option><option value="2">Media</option><option value="3">Alta</option></select>
+      <button type="button" class="btn" id="qmore">Dettagli</button>
+      <button type="submit" class="btn go">Aggiungi</button>
+    </div>
+    <div class="hint" id="hint"></div>
+  </form>
+  <div class="fbar" id="fbar"></div>
+  <main id="v"></main>
+</div>
+</div>
+<nav class="tabs" id="tabs" aria-label="Viste"></nav>
+
+<div class="dlg" id="dlg" hidden>
+  <form id="ef">
+    <h3 id="eh">Modifica attività</h3>
+    <label>Attività<input id="et" maxlength="300" required></label>
+    <div class="f2">
+      <label>Area<select id="ea"></select></label>
+      <label>Stato<select id="es"><option value="todo">Da fare</option><option value="doing">In corso</option><option value="wait">In attesa</option></select></label>
+      <label>Priorità<select id="ep"><option value="0">Nessuna</option><option value="1">Bassa</option><option value="2">Media</option><option value="3">Alta</option></select></label>
+      <label>Data<input id="ed" type="date"></label>
+      <label>Ora<input id="etm" type="time"></label>
+      <label>Tempo stimato<select id="ee"></select></label>
+      <label>Ripetizione<select id="er"></select></label>
+      <label id="ewfl">In attesa di<input id="ewf" maxlength="80" placeholder="Persona o ente"></label>
+    </div>
+    <div><label style="margin-bottom:6px">Checklist</label><ul class="subl" id="esub"></ul>
+      <div class="mrow"><input id="esubn" placeholder="Aggiungi un passaggio" maxlength="200"><button type="button" class="btn" id="esubadd">Aggiungi</button></div></div>
+    <label>Note<textarea id="en" maxlength="4000"></textarea></label>
+    <div class="acts">
+      <span><button type="button" class="btn danger" id="edel">Elimina</button><button type="button" class="btn" id="edup">Duplica</button></span>
+      <span><button type="button" class="btn" id="eclose">Annulla</button><button type="submit" class="btn go">Salva</button></span>
+    </div>
+  </form>
+</div>
+<div class="toast" id="toast" hidden><span></span><button type="button">Annulla</button></div>
+</body>
+</html>
