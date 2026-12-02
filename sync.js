@@ -20,6 +20,10 @@ let retryTimer = null, retryDelay = 2000, flushTimer = null, cacheTimer = null;
 let pulling = null, idleWaiters = [];
 let schemaWarned = false;  // "run migration 002" toast already shown in this session
 let base = '';             // project URL without trailing slash (calendar feed link)
+// Saved session not renewed yet (weak network, iPhone waking up): the app works on the local copy,
+// sends and downloads nothing, and keeps renewing instead of asking for a new code.
+// authFailed: a renewal really failed (status shows «Riconnessione…» instead of «Collegamento…»).
+let authWait = false, authFailed = false, authTimer = null, authDelay = 5000, resuming = false;
 
 /* ---------- helpers ---------- */
 const iso = ms => new Date(ms).toISOString();
@@ -31,6 +35,13 @@ const key = s => `agenda:${user.id}:${s}`;
 const isDataError = e => !!(e && typeof e.code === 'string' && /^(22|23)/.test(e.code));
 // Unknown column: the client is newer than the database (migration 002 not run yet).
 const isSchemaError = e => !!(e && (e.code === 'PGRST204' || e.code === '42703'));
+// Refresh token of the session saved by supabase-js for this user (null if none / other user).
+function storedRefresh(uid) {
+  const s = readJSON('agenda-auth');
+  const tok = s && (s.refresh_token || (s.currentSession && s.currentSession.refresh_token));
+  const id = s && ((s.user && s.user.id) || (s.currentSession && s.currentSession.user && s.currentSession.user.id));
+  return tok && (!uid || !id || id === uid) ? tok : null;
+}
 const pendingCount = () => Object.keys(pending).length + (pendingProfile ? 1 : 0);
 
 function toRow(id, t, u, deleted) {
@@ -77,6 +88,7 @@ function status() {
   const n = pendingCount();
   let msg, cls = '';
   if (!navigator.onLine) { msg = n ? `Offline – modifiche in attesa (${n})` : 'Offline'; cls = 'warn'; }
+  else if (authWait && authFailed) { msg = n ? `Riconnessione… (${n} in attesa)` : 'Riconnessione…'; cls = 'warn'; }
   else if (lastError && lastError.where === 'schema') {
     msg = 'Database da aggiornare' + (n ? ` (${n} in attesa)` : ''); cls = 'warn';
   }
@@ -127,8 +139,9 @@ function pull() {
   return pulling;
 }
 async function doPull() {
-  if (!user || !navigator.onLine) return;
+  if (!user || !navigator.onLine || authWait) return;
   const uid = user.id;
+  if (!(await sessionOk()) || !user || user.id !== uid) return;
   try {
     const { data: prof, error: pe } = await sb.from('profiles').select('*').eq('user_id', uid).maybeSingle();
     if (pe) throw pe;
@@ -204,10 +217,11 @@ async function flush() {
   clearTimeout(flushTimer); flushTimer = null;
   if (!user) return;
   if (flushing) { again = true; return; }
-  if (!navigator.onLine || !pendingCount()) { status(); settleIdle(); return; }
+  if (!navigator.onLine || authWait || !pendingCount()) { status(); settleIdle(); return; }
   flushing = true; status();
   const uid = user.id;
   try {
+    if (!(await sessionOk()) || !user || user.id !== uid) return;
     if (pendingProfile) {
       const p = pendingProfile;
       const { data, error } = await sb.from('profiles').upsert(p, { onConflict: 'user_id' }).select('user_id, areas, cap, updated_at');
@@ -239,9 +253,9 @@ async function flush() {
         hooks.notify('Database da aggiornare: esegui la migrazione 002 in Supabase. Le modifiche restano su questo dispositivo.');
       }
     }
-    if (e && (e.status === 401 || e.code === 'PGRST301' || e.code === 'PGRST303')) {
-      const { data } = await sb.auth.getSession().catch(() => ({ data: {} }));
-      if (!data || !data.session) { hooks.needLogin(); return; }
+    // Without a valid session supabase-js sends the anon key: the database answers 42501.
+    if (e && (e.code === '42501' || e.code === 'PGRST301' || e.code === 'PGRST303')) {
+      if (!(await sessionOk())) return;
     }
     retryLater();
   } finally {
@@ -250,7 +264,7 @@ async function flush() {
   }
 }
 function settleIdle() {
-  if (flushing || (navigator.onLine && pendingCount() && !lastError)) return;
+  if (flushing || (navigator.onLine && !authWait && pendingCount() && !lastError)) return;
   const w = idleWaiters; idleWaiters = [];
   w.forEach(f => f({ left: pendingCount(), error: lastError }));
 }
@@ -258,7 +272,7 @@ const whenIdle = () => new Promise(res => { idleWaiters.push(res); settleIdle();
 
 /* ---------- realtime ---------- */
 function subscribe() {
-  if (channel || !user) return;
+  if (channel || !user || authWait) return;
   const uid = user.id;
   channel = sb.channel('agenda-' + uid)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'tasks', filter: 'user_id=eq.' + uid },
@@ -279,7 +293,7 @@ function begin(u) {
   lastError = null; pulled = false; retryDelay = 2000;
   hooks.load(c ? { areas: c.areas, cap: c.cap, wh: c.wh, tasks: c.tasks } : null);
   status();
-  if (navigator.onLine) { subscribe(); pull().then(flush); }
+  if (navigator.onLine && !authWait) { subscribe(); pull().then(flush); }
   return user;
 }
 function end() {
@@ -288,13 +302,51 @@ function end() {
   retryTimer = flushTimer = cacheTimer = null;
   user = null; pending = {}; pendingProfile = null; stamps = {}; profileStamp = 0; since = null;
   lastError = null; pulled = false; schemaWarned = false;
+  authWait = authFailed = false; clearTimeout(authTimer); authTimer = null; authDelay = 5000;
 }
 
-addEventListener('online', () => { if (!user) return; retryDelay = 2000; lastError = null; subscribe(); flush(); pull(); });
+// True when supabase-js has a valid session (renewing it if expired). Otherwise: if a session is
+// still saved the failure was temporary (network) → wait and retry; if not, it was revoked → code.
+async function sessionOk() {
+  let s = null;
+  try { ({ data: { session: s } } = await sb.auth.getSession()); } catch (e) { s = null; }
+  if (s && s.user) return true;
+  if (!user) return false;
+  if (storedRefresh(user.id)) { if (!authWait) { authWait = authFailed = true; status(); resume(); } }
+  else hooks.needLogin();
+  return false;
+}
+
+// Renews the saved session in the background with getSession() (one renewal only if expired).
+// Note: auth-js caches a failed renewal of the same token for 60 s; an explicit trigger
+// (back online, app in front, «Sincronizza ora») clears that cache to retry at once.
+async function resume(now) {
+  clearTimeout(authTimer); authTimer = null;
+  if (!user || !authWait || !navigator.onLine || resuming) return; // 'online' / visibilitychange call us again
+  if (now && 'lastRefreshFailure' in sb.auth) sb.auth.lastRefreshFailure = null;
+  const uid = user.id;
+  resuming = true;
+  let s = null;
+  try { ({ data: { session: s } } = await sb.auth.getSession()); } catch (e) { s = null; }
+  finally { resuming = false; }
+  if (!user || user.id !== uid || !authWait) return;
+  if (s && s.user) {
+    if (s.user.id !== uid) { end(); hooks.needLogin(); return; }
+    authWait = authFailed = false; authDelay = 5000; lastError = null; status();
+    subscribe(); pull().then(flush);
+    return;
+  }
+  if (!storedRefresh(uid)) { authWait = authFailed = false; status(); hooks.needLogin(); return; }
+  authFailed = true; status();
+  authTimer = setTimeout(resume, authDelay);
+  authDelay = Math.min(authDelay * 2, 60e3);
+}
+
+addEventListener('online', () => { if (!user) return; if (authWait) { authDelay = 5000; resume(true); return; } retryDelay = 2000; lastError = null; subscribe(); flush(); pull(); });
 addEventListener('offline', status);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) { if (cacheTimer) saveCache(); return; }
-  if (user && navigator.onLine) { subscribe(); pull(); flush(); }
+  if (user && navigator.onLine) { if (authWait) { resume(true); return; } subscribe(); pull(); flush(); }
 });
 
 /* ---------- public API ---------- */
@@ -308,13 +360,18 @@ export async function init(cfg, h) {
   });
   sb.auth.onAuthStateChange(ev => {
     if (ev === 'SIGNED_OUT' && user) { end(); hooks.needLogin(); }
+    else if ((ev === 'TOKEN_REFRESHED' || ev === 'SIGNED_IN') && user) {
+      if (authWait) setTimeout(resume, 0);
+      else if (lastError || !pulled) setTimeout(() => { if (!user || authWait) return; lastError = null; subscribe(); pull().then(flush); }, 0);
+    }
   });
+  // Session saved on this device: open the local copy at once (getSession may take ~25 s
+  // offline while supabase-js retries) and connect in the background. Never ask for a code here.
+  const last = readJSON('agenda:last-user');
+  if (last && last.id && storedRefresh(last.id)) { authWait = true; begin(last); resume(); return user; }
   let session = null;
   try { ({ data: { session } } = await sb.auth.getSession()); } catch (e) { session = null; }
   if (session && session.user) return begin(session.user);
-  // Offline start with a session we cannot refresh right now: open the cached data.
-  const last = readJSON('agenda:last-user');
-  if (last && last.id && !navigator.onLine && localStorage.getItem('agenda-auth')) return begin(last);
   return null;
 }
 
@@ -328,7 +385,8 @@ export async function verifyCode(email, token) {
   if (error) throw error;
   if (!data || !data.user) throw new Error('Accesso non riuscito');
   if (user && user.id !== data.user.id) end();
-  return user && user.id === data.user.id ? (pull().then(flush), user) : begin(data.user);
+  authWait = authFailed = false; clearTimeout(authTimer); authTimer = null;
+  return user && user.id === data.user.id ? (subscribe(), pull().then(flush), user) : begin(data.user);
 }
 
 // Signs out this device only; other devices stay signed in. Local copy is removed.
@@ -373,7 +431,7 @@ export async function importTasks(entries) {
   return done;
 }
 
-export function syncNow() { if (!user) return; lastError = null; retryDelay = 2000; subscribe(); flush(); pull(); }
+export function syncNow() { if (!user) return; if (authWait) { authDelay = 5000; resume(true); return; } lastError = null; retryDelay = 2000; subscribe(); flush(); pull(); }
 export const currentUser = () => user;
 export const queued = () => pendingCount();
 
