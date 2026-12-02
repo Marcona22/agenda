@@ -79,7 +79,7 @@ Tempo per la prima configurazione: circa 30 minuti. Servono solo il browser e un
    - Visibilità **Public**: GitHub Pages gratuito richiede un repository pubblico. Nel repository non c'è nessun dato personale e nessuna chiave segreta.
    - Clicca *Create repository*.
 2. Nella pagina del repository clicca *uploading an existing file*.
-   - Trascina **tutti i file e le cartelle** del progetto: `index.html`, `app.js`, `plan.js`, `sync.js`, `style.css`, `config.js`, `config.example.js`, `sw.js`, `manifest.webmanifest`, `README.md` e le cartelle `icons` e `supabase`.
+   - Trascina **tutti i file e le cartelle** del progetto: `index.html`, `app.js`, `plan.js`, `cal.js`, `dnd.js`, `sync.js`, `style.css`, `config.js`, `config.example.js`, `sw.js`, `manifest.webmanifest`, `README.md` e le cartelle `icons` e `supabase`.
    - Clicca *Commit changes*.
 3. Vai in **Settings → Pages**:
    - *Source*: *Deploy from a branch*;
@@ -152,6 +152,59 @@ Se vedi **Database da aggiornare** accanto alla data, esegui la migrazione del p
 
 Per un'installazione nuova basta `supabase/schema.sql`: contiene già le colonne nuove.
 
+## 9. Aggiornamento: calendario e trascinamento
+
+Questa versione aggiunge la vista **Mese**, il trascinamento delle attività e un calendario da vedere nell'app **Calendario** dell'iPhone e del Mac.
+
+Il Mese e il trascinamento funzionano subito. Il calendario ha bisogno di una tabella nuova e di una funzione di Supabase. Rispetta quest'ordine:
+
+1. **Prima il database.** In Supabase apri **SQL Editor** → *New query*.
+   - Apri il file `supabase/migrations/003_calendar.sql`, copia tutto e incollalo nell'editor.
+   - Clicca **Run**. Deve comparire *Success*.
+   - Se lo esegui due volte non succede nulla di male: il link già attivo resta valido.
+2. **Poi la funzione.** Apri **Edge Functions** → *Deploy a new function* → *Via Editor*.
+   - Come nome scrivi **`agenda-ical`**.
+   - Cancella tutto il codice di esempio. Al suo posto incolla il contenuto del file `supabase/functions/agenda-ical/index.ts`.
+   - Clicca *Deploy function*.
+3. **Spegni la verifica JWT.** Nella pagina della funzione apri la scheda **Details**.
+   - Disattiva **«Enforce JWT Verification»** e clicca *Save changes*.
+   - Senza questo passo il Calendario riceve un errore 401, perché non manda credenziali.
+4. **Prova la funzione.** Apri nel browser questo indirizzo, con 64 zeri alla fine:
+
+   ```
+   https://<ref>.supabase.co/functions/v1/agenda-ical/0000000000000000000000000000000000000000000000000000000000000000.ics
+   ```
+
+   - Al posto di `https://<ref>.supabase.co` metti il tuo *Project URL*.
+   - Deve rispondere **«Non trovato»** (404). Va bene così: quel link non esiste.
+   - Se risponde 401 (*Missing authorization header* o *Invalid JWT*), la verifica JWT è ancora accesa. Torna al passo 3.
+5. **Secrets: di solito non servono.** Aggiungine uno solo se la prova con un link vero risponde 503 e il log della funzione dice «rpc 401».
+   - Apri **Edge Functions → Secrets** e aggiungi `AGENDA_SECRET_KEY`.
+   - Come valore usa una chiave segreta `sb_secret_…` del progetto (*Settings → API Keys*).
+   - Questa chiave resta solo in Supabase: non va mai in `config.js` né su GitHub.
+6. **Poi l'app.** Carica su GitHub i file nuovi, compresi `cal.js`, `dnd.js` e la cartella `supabase/functions`.
+   - In `sw.js` deve esserci `const VERSION = 'v4'` e `'./cal.js', './dnd.js'` nell'elenco `FILES`. Nei file di questa versione è già così.
+
+**Iscriviti al calendario**
+
+1. Nell'app apri **Preferenze** → *Calendario dell'iPhone e del Mac* → **Attiva il calendario**.
+2. Tocca **Iscriviti nel Calendario** e conferma l'iscrizione nell'app Calendario.
+3. Se il pulsante non apre il Calendario, tocca **Copia link** e poi:
+   - **iPhone:** Impostazioni → App → Calendario → Account calendario → Aggiungi account → Altro → Aggiungi calendario sottoscritto. Incolla il link.
+   - **Mac:** Calendario → Archivio → Nuova sottoscrizione calendario… Incolla il link. Scegli «Sul Mac» come posizione se non vuoi che passi da iCloud.
+4. Ripeti sull'altro dispositivo. Il link è lo stesso: lo trovi in Preferenze anche lì.
+
+**Da sapere**
+
+- Il calendario è in sola lettura. Le modifiche si fanno nell'app.
+- Contiene gli appuntamenti e le attività a ora fissa. Con la casella *Includi anche le attività senza orario* compaiono anche quelle, come eventi di un giorno intero con ☐.
+- Sul Mac, l'iscrizione via iCloud passa dai server Apple e si aggiorna più lentamente.
+- L'iPhone aggiorna il calendario secondo *Impostazioni → Calendario → Account → Scarica nuovi dati*.
+- Il link funziona come una chiave. Se è finito in mani sbagliate, tocca **Cambia link**: il vecchio smette di funzionare. Poi rifai l'iscrizione nel Calendario con il link nuovo.
+- Se in Preferenze vedi **Database da aggiornare: esegui la migrazione 003 in Supabase.**, esegui il passo 1.
+
+Per un'installazione nuova basta `supabase/schema.sql`: contiene già la tabella del calendario. La funzione va comunque creata (passi 2–5).
+
 ---
 
 ## Note tecniche
@@ -159,12 +212,16 @@ Per un'installazione nuova basta `supabase/schema.sql`: contiene già le colonne
 - **Struttura:** HTML, CSS e JavaScript senza build. `@supabase/supabase-js` è fissato alla versione **2.119.0** da jsDelivr.
 - **File:**
   - `app.js`: interfaccia e logica delle viste;
-  - `plan.js`: funzioni pure senza DOM né rete (date, piano della giornata, revisione, inserimento rapido);
-  - `sync.js`: accesso, cache locale, coda offline, Realtime;
+  - `plan.js`: funzioni pure senza DOM né rete (date, ricorrenze, piano della giornata, revisione, inserimento rapido);
+  - `cal.js`: funzioni pure del Mese e del trascinamento (griglia, previsioni delle ricorrenze, carico del giorno, regole di rilascio e Annulla);
+  - `dnd.js`: trascinamento con Pointer Events (pressione lunga al tocco, scorrimento automatico);
+  - `sync.js`: accesso, cache locale, coda offline, Realtime, link del calendario;
   - `sw.js`: copia offline dell'app;
-  - `supabase/schema.sql`: tabelle, vincoli, RLS, trigger, Realtime;
-  - `supabase/migrations/`: modifiche al database da eseguire una volta sui progetti già creati (per esempio `002_day_planner.sql`);
-  - `tests/`: test di `plan.js`. Si eseguono con `node --test tests/` (Node 22.12 o successivo). Non servono sul sito.
+  - `supabase/schema.sql`: tabelle, vincoli, RLS, trigger, Realtime, tabella e funzioni del calendario;
+  - `supabase/migrations/`: modifiche al database da eseguire una volta sui progetti già creati (`002_day_planner.sql`, `003_calendar.sql`);
+  - `supabase/functions/agenda-ical/index.ts`: la funzione Edge che produce il file `.ics` per il Calendario. Un solo file senza import e senza segreti;
+  - `tests/`: test di `plan.js`, `cal.js`, `dnd.js` e della funzione del calendario. Si eseguono con `node --test tests/` (Node 23.6 o successivo, che importa i file `.ts`). Non servono sul sito.
+  - `tests/sql-check.mjs`: prova facoltativa del database con PGlite, fuori da `node --test`. Si esegue con `node tests/sql-check.mjs <percorso di pglite>/dist/index.js <schema.sql precedente>`.
 - **Conflitti** (*last-writer-wins*): ogni modifica porta l'ora in cui è stata fatta sul dispositivo (`updated_at`). Il database scarta una modifica più vecchia di quella salvata e non accetta orari più avanti di 2 minuti rispetto al server. Gli scaricamenti incrementali usano invece l'ora del server (`synced_at`).
 - **Cancellazioni:** le attività eliminate sono marcate con `deleted_at`, così la cancellazione arriva anche ai dispositivi rimasti offline.
 - **Ricorrenze:** l'attività successiva ha un identificativo ricavato da quella completata. Completarla su due dispositivi produce comunque una sola riga.

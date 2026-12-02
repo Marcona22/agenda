@@ -176,3 +176,24 @@ export function parse(str, ctx = {}) {
   if (r.tm && !r.k && APP_RE.test(r.t)) r.k = 'app';
   return r;
 }
+
+/* recurrence (nextDate and nextId moved here from app.js, same semantics) */
+// Date of the occurrence created when `t` is completed on `today` (app.js complete()):
+// the step after t.d, skipping the ones already past (an overdue daily task resumes today).
+export function nextDate(t, today) { let x = step(t.d || today, t.r), i = 0; while (x < today && i++ < 800) x = step(x, t.r); return x; }
+// Id of that occurrence: derived from the completed one, so two devices create the same row.
+export function nextId(id) {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (let i = 0; i < id.length; i++) { const c = id.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 'r' + (h2 >>> 0).toString(36) + (h1 >>> 0).toString(36);
+}
+// Projected (never stored) dates of an open recurring task after its own date, up to `until`:
+// what repeated completions would create (nextDate() first, then step()). [] if done or not recurring.
+export function series(t, today, until, max = 200) {
+  if (!t || !t.r || t.done || !t.d) return [];
+  const out = []; let x = nextDate(t, today);
+  while (x <= until && out.length < max) { out.push(x); x = step(x, t.r); }
+  return out;
+}

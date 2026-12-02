@@ -19,6 +19,7 @@ let flushing = false, again = false, lastError = null, pulled = false;
 let retryTimer = null, retryDelay = 2000, flushTimer = null, cacheTimer = null;
 let pulling = null, idleWaiters = [];
 let schemaWarned = false;  // "run migration 002" toast already shown in this session
+let base = '';             // project URL without trailing slash (calendar feed link)
 
 /* ---------- helpers ---------- */
 const iso = ms => new Date(ms).toISOString();
@@ -301,6 +302,7 @@ document.addEventListener('visibilitychange', () => {
 // Returns the signed-in user, or null when the login screen is needed.
 export async function init(cfg, h) {
   hooks = h;
+  base = String(cfg.SUPABASE_URL).replace(/\/+$/, '');
   sb = createClient(cfg.SUPABASE_URL, cfg.SUPABASE_KEY, {
     auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'agenda-auth' },
   });
@@ -374,3 +376,33 @@ export async function importTasks(entries) {
 export function syncNow() { if (!user) return; lastError = null; retryDelay = 2000; subscribe(); flush(); pull(); }
 export const currentUser = () => user;
 export const queued = () => pendingCount();
+
+/* ---------- calendar feed (Preferenze → Calendario) ---------- */
+// Online only, never queued: explicit actions that fail without the network.
+// The token lives only in memory in app.js (never in localStorage, cache or backup).
+const feedKind = e => !navigator.onLine || /fetch|network|load failed/i.test(String(e && e.message)) ? 'offline'
+  : e && /^(PGRST202|PGRST205|42P01|42883)$/.test(String(e.code)) ? 'schema' : 'other';
+const feedFail = e => { throw Object.assign(new Error(String((e && e.message) || 'feed')), { kind: feedKind(e) }); };
+export async function feedGet() {          // {tok, todos} | null
+  if (!user) feedFail({});
+  const { data, error } = await sb.from('calendar_feeds').select('token, todos').eq('user_id', user.id).maybeSingle();
+  if (error) feedFail(error);
+  return data ? { tok: data.token, todos: !!data.todos } : null;
+}
+export async function feedRotate() {       // creates or changes the link: returns the new token
+  const { data, error } = await sb.rpc('agenda_feed_rotate');
+  if (error || typeof data !== 'string') feedFail(error || {});
+  return data;
+}
+export async function feedTodos(on) {
+  if (!user) feedFail({});
+  const { data, error } = await sb.from('calendar_feeds').update({ todos: !!on }).eq('user_id', user.id).select('user_id');
+  if (error) feedFail(error);
+  // No row: the feed was turned off on another device (an update of 0 rows is not an error).
+  if (!data || !data.length) throw Object.assign(new Error('feed gone'), { kind: 'gone' });
+}
+export async function feedOff() {
+  const { error } = await sb.from('calendar_feeds').delete().eq('user_id', user.id);
+  if (error) feedFail(error);
+}
+export const feedUrl = tok => /^[0-9a-f]{64}$/.test(tok || '') ? `${base}/functions/v1/agenda-ical/${tok}.ics` : '';

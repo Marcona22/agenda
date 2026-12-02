@@ -1,10 +1,10 @@
 // sw.js — offline shell for Agenda.
 // Bump VERSION whenever you publish a change, so old caches are dropped.
-const VERSION = 'v3';
+const VERSION = 'v4';
 const SHELL = `agenda-shell-${VERSION}`;
 const CDN = `agenda-cdn-${VERSION}`;
 const FILES = [
-  './', './index.html', './style.css', './app.js', './plan.js', './sync.js', './config.js',
+  './', './index.html', './style.css', './app.js', './plan.js', './cal.js', './dnd.js', './sync.js', './config.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png',
   './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
 ];

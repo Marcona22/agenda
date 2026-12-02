@@ -40,7 +40,7 @@
   <div class="brand"><i></i>Agenda</div>
   <nav class="nav" id="nav"></nav>
   <div><h4>Aree</h4><div class="alist" id="alist"></div></div>
-  <div class="keys"><kbd>N</kbd> nuova · <kbd>P</kbd> pianifica · <kbd>/</kbd> cerca · <kbd>1</kbd>–<kbd>7</kbd> viste</div>
+  <div class="keys"><kbd>N</kbd> nuova · <kbd>P</kbd> pianifica · <kbd>M</kbd> mese · <kbd>/</kbd> cerca · <kbd>1</kbd>–<kbd>8</kbd> viste</div>
 </aside>
 <div class="main">
   <header class="top">
@@ -64,6 +64,7 @@
 </div>
 </div>
 <nav class="tabs" id="tabs" aria-label="Viste"></nav>
+<div class="dock" id="dock" aria-hidden="true"></div>
 
 <div class="dlg" id="dlg" hidden>
   <form id="ef">
@@ -90,6 +91,6 @@
     </div>
   </form>
 </div>
-<div class="toast" id="toast" hidden><span></span><button type="button">Annulla</button></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden><span></span><button type="button">Annulla</button></div>
 </body>
 </html>
