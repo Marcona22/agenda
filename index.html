@@ -40,7 +40,7 @@
   <div class="brand"><i></i>Agenda</div>
   <nav class="nav" id="nav"></nav>
   <div><h4>Aree</h4><div class="alist" id="alist"></div></div>
-  <div class="keys"><kbd>N</kbd> nuova · <kbd>/</kbd> cerca · <kbd>1</kbd>–<kbd>7</kbd> viste</div>
+  <div class="keys"><kbd>N</kbd> nuova · <kbd>P</kbd> pianifica · <kbd>/</kbd> cerca · <kbd>1</kbd>–<kbd>7</kbd> viste</div>
 </aside>
 <div class="main">
   <header class="top">
@@ -49,7 +49,7 @@
   </header>
   <div class="kpis" id="kpis"></div>
   <form class="add" id="add" autocomplete="off">
-    <input id="q" placeholder="Nuova attività… es. Inviare preventivo ven 15:00 #lavoro 30m !" aria-label="Nuova attività" maxlength="300">
+    <input id="q" placeholder="Nuova attività… es. Preventivo Rossi 1h #lavoro · Riunione ven dalle 10 alle 11" aria-label="Nuova attività" maxlength="300">
     <div class="row">
       <select id="qa" aria-label="Area"></select>
       <input id="qd" type="date" aria-label="Data">
@@ -71,14 +71,16 @@
     <label>Attività<input id="et" maxlength="300" required></label>
     <div class="f2">
       <label>Area<select id="ea"></select></label>
+      <label>Tipo<select id="ek"><option value="">Attività</option><option value="app">Appuntamento</option></select></label>
       <label>Stato<select id="es"><option value="todo">Da fare</option><option value="doing">In corso</option><option value="wait">In attesa</option></select></label>
       <label>Priorità<select id="ep"><option value="0">Nessuna</option><option value="1">Bassa</option><option value="2">Media</option><option value="3">Alta</option></select></label>
       <label>Data<input id="ed" type="date"></label>
       <label>Ora<input id="etm" type="time"></label>
-      <label>Tempo stimato<select id="ee"></select></label>
+      <label><span id="eel">Tempo stimato</span><select id="ee"></select></label>
       <label>Ripetizione<select id="er"></select></label>
       <label id="ewfl">In attesa di<input id="ewf" maxlength="80" placeholder="Persona o ente"></label>
     </div>
+    <p class="note" id="eknote" hidden>Senza ora l'appuntamento non occupa spazio nel piano.</p>
     <div><label style="margin-bottom:6px">Checklist</label><ul class="subl" id="esub"></ul>
       <div class="mrow"><input id="esubn" placeholder="Aggiungi un passaggio" maxlength="200"><button type="button" class="btn" id="esubadd">Aggiungi</button></div></div>
     <label>Note<textarea id="en" maxlength="4000"></textarea></label>

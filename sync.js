@@ -18,6 +18,7 @@ let since = null;          // highest server synced_at already downloaded
 let flushing = false, again = false, lastError = null, pulled = false;
 let retryTimer = null, retryDelay = 2000, flushTimer = null, cacheTimer = null;
 let pulling = null, idleWaiters = [];
+let schemaWarned = false;  // "run migration 002" toast already shown in this session
 
 /* ---------- helpers ---------- */
 const iso = ms => new Date(ms).toISOString();
@@ -27,6 +28,8 @@ const readJSON = k => { try { return JSON.parse(localStorage.getItem(k) || 'null
 const writeJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } };
 const key = s => `agenda:${user.id}:${s}`;
 const isDataError = e => !!(e && typeof e.code === 'string' && /^(22|23)/.test(e.code));
+// Unknown column: the client is newer than the database (migration 002 not run yet).
+const isSchemaError = e => !!(e && (e.code === 'PGRST204' || e.code === '42703'));
 const pendingCount = () => Object.keys(pending).length + (pendingProfile ? 1 : 0);
 
 function toRow(id, t, u, deleted) {
@@ -37,6 +40,9 @@ function toRow(id, t, u, deleted) {
     due_date: t.d || null, due_time: t.tm || null,
     priority: t.pr || 0, status: t.s || 'todo', waiting_for: t.wf || '',
     estimate_min: t.est || 0, recurrence: t.r || '',
+    // Only when the caller knows the field: an older app.js (cached during an update) has no
+    // `k`, and must leave the stored kind alone instead of turning an appointment into a task.
+    ...('k' in t ? { kind: t.k === 'app' ? 'app' : '' } : {}),
     checklist: Array.isArray(t.sub) ? t.sub : [], notes: t.n || '',
     done: !!t.done, done_at: t.done && t.dt ? iso(t.dt) : null,
     created_at: iso(t.c || u), updated_at: iso(u),
@@ -48,6 +54,7 @@ function fromRow(r) {
     t: r.title, a: r.area_id, d: r.due_date || '', tm: (r.due_time || '').slice(0, 5),
     pr: r.priority, s: r.status, wf: r.waiting_for, est: r.estimate_min, r: r.recurrence,
     sub: r.checklist, n: r.notes, done: r.done,
+    k: r.kind === 'app' ? 'app' : '',
     dt: r.done_at ? toMs(r.done_at) : null, c: r.created_at ? toMs(r.created_at) : 0,
   };
 }
@@ -69,6 +76,9 @@ function status() {
   const n = pendingCount();
   let msg, cls = '';
   if (!navigator.onLine) { msg = n ? `Offline – modifiche in attesa (${n})` : 'Offline'; cls = 'warn'; }
+  else if (lastError && lastError.where === 'schema') {
+    msg = 'Database da aggiornare' + (n ? ` (${n} in attesa)` : ''); cls = 'warn';
+  }
   else if (lastError) { msg = 'Errore di sincronizzazione' + (n ? ` (${n} in attesa)` : ''); cls = 'warn'; }
   else if (n) msg = `Sincronizzazione… (${n})`;
   else if (!pulled) msg = 'Collegamento…';
@@ -103,7 +113,10 @@ function applyProfileRow(r) {
   }
   if (profileStamp > u) return;
   profileStamp = u;
-  hooks.applyProfile({ areas: r.areas, cap: r.cap });
+  // wh is null when the server has no working-hours columns yet: the app keeps its value.
+  const wh = r.work_start == null ? null
+    : { s: r.work_start, e: r.work_end, bs: r.break_start, be: r.break_end };
+  hooks.applyProfile({ areas: r.areas, cap: r.cap, wh });
   saveCacheSoon(); hooks.changed(); status();
 }
 
@@ -218,6 +231,13 @@ async function flush() {
   } catch (e) {
     lastError = Object.assign(e || {}, { where: 'push' });
     console.warn('Agenda: invio non riuscito', e && e.message);
+    if (isSchemaError(e)) {
+      lastError.where = 'schema';
+      if (!schemaWarned) {
+        schemaWarned = true;
+        hooks.notify('Database da aggiornare: esegui la migrazione 002 in Supabase. Le modifiche restano su questo dispositivo.');
+      }
+    }
     if (e && (e.status === 401 || e.code === 'PGRST301' || e.code === 'PGRST303')) {
       const { data } = await sb.auth.getSession().catch(() => ({ data: {} }));
       if (!data || !data.session) { hooks.needLogin(); return; }
@@ -256,7 +276,7 @@ function begin(u) {
   pending = (q && q.pending) || {}; pendingProfile = (q && q.pendingProfile) || null;
   stamps = (c && c.stamps) || {}; profileStamp = (c && c.profileStamp) || 0; since = (c && c.since) || null;
   lastError = null; pulled = false; retryDelay = 2000;
-  hooks.load(c ? { areas: c.areas, cap: c.cap, tasks: c.tasks } : null);
+  hooks.load(c ? { areas: c.areas, cap: c.cap, wh: c.wh, tasks: c.tasks } : null);
   status();
   if (navigator.onLine) { subscribe(); pull().then(flush); }
   return user;
@@ -266,7 +286,7 @@ function end() {
   [retryTimer, flushTimer, cacheTimer].forEach(clearTimeout);
   retryTimer = flushTimer = cacheTimer = null;
   user = null; pending = {}; pendingProfile = null; stamps = {}; profileStamp = 0; since = null;
-  lastError = null; pulled = false;
+  lastError = null; pulled = false; schemaWarned = false;
 }
 
 addEventListener('online', () => { if (!user) return; retryDelay = 2000; lastError = null; subscribe(); flush(); pull(); });
@@ -326,11 +346,14 @@ export function saveTask(id, obj, prev) {
   saveQueue(); saveCacheSoon(); status(); flushSoon();
 }
 
-export function saveProfile(areas, cap) {
+export function saveProfile(areas, cap, wh) {
   if (!user) return;
   const now = Math.max(Date.now(), profileStamp + 1);
   profileStamp = now;
-  pendingProfile = { user_id: user.id, areas, cap, updated_at: iso(now) };
+  // An older app.js calls saveProfile(areas, cap): keep the stored working hours.
+  const w = wh && typeof wh === 'object'
+    ? { work_start: wh.s, work_end: wh.e, break_start: wh.bs, break_end: wh.be } : {};
+  pendingProfile = { user_id: user.id, areas, cap, ...w, updated_at: iso(now) };
   saveQueue(); saveCacheSoon(); status(); flushSoon();
 }
 

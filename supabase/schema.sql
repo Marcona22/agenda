@@ -13,10 +13,16 @@ create table if not exists public.profiles (
               references auth.users (id) on delete cascade,
   areas       jsonb not null default '[]'::jsonb,
   cap         int   not null default 6,
+  work_start  smallint not null default 540,       -- working hours, minutes from midnight (9:00)
+  work_end    smallint not null default 1080,      -- 18:00
+  break_start smallint not null default 780,       -- 13:00 (break_start = break_end: no break)
+  break_end   smallint not null default 840,       -- 14:00
   updated_at  timestamptz not null default now(),  -- client edit time (last-writer-wins key)
   synced_at   timestamptz not null default now(),  -- server receive time (incremental download)
   constraint profiles_areas_is_array check (jsonb_typeof(areas) = 'array' and jsonb_array_length(areas) <= 50),
-  constraint profiles_cap_range      check (cap between 1 and 16)
+  constraint profiles_cap_range      check (cap between 1 and 16),
+  constraint profiles_work_hours     check (work_start between 0 and 1439 and work_end between 1 and 1440 and work_start < work_end),
+  constraint profiles_break          check (break_start between 0 and 1440 and break_end between 0 and 1440 and break_start <= break_end)
 );
 
 create table if not exists public.tasks (
@@ -32,7 +38,8 @@ create table if not exists public.tasks (
   waiting_for   text not null default '',
   estimate_min  int  not null default 0,
   recurrence    text not null default '',
-  checklist     jsonb not null default '[]'::jsonb,
+  kind          text not null default '',            -- '' = task, 'app' = appointment
+  checklist    jsonb not null default '[]'::jsonb,
   notes         text not null default '',
   done          boolean not null default false,
   done_at       timestamptz,
@@ -53,6 +60,7 @@ create table if not exists public.tasks (
   constraint tasks_waiting_len   check (char_length(waiting_for) <= 80),
   constraint tasks_estimate      check (estimate_min between 0 and 1440),
   constraint tasks_recurrence    check (recurrence in ('', 'd', 'wd', 'w', 'm')),
+  constraint tasks_kind          check (kind in ('', 'app')),
   constraint tasks_checklist     check (jsonb_typeof(checklist) = 'array' and jsonb_array_length(checklist) <= 40),
   constraint tasks_notes_len     check (char_length(notes) <= 4000),
   constraint tasks_done_at       check (done or done_at is null)
@@ -169,3 +177,50 @@ begin
   end if;
 end;
 $$;
+
+-- ---------------------------------------------------------------------
+-- 6. Migrations for databases created earlier
+--
+-- Same body as supabase/migrations/002_day_planner.sql (without
+-- begin/commit). On an old database it adds the new columns and
+-- constraints; on a new one every step is skipped, because the columns
+-- and the constraints (same names) already exist.
+-- ---------------------------------------------------------------------
+
+-- Attività: tipo (''= attività, 'app' = appuntamento)
+alter table public.tasks
+  add column if not exists kind text not null default '';
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint
+                 where conname = 'tasks_kind' and conrelid = 'public.tasks'::regclass) then
+    alter table public.tasks add constraint tasks_kind check (kind in ('', 'app'));
+  end if;
+end;
+$$;
+
+-- Profilo: orario di lavoro e pausa, in minuti dalla mezzanotte
+alter table public.profiles
+  add column if not exists work_start  smallint not null default 540,
+  add column if not exists work_end    smallint not null default 1080,
+  add column if not exists break_start smallint not null default 780,
+  add column if not exists break_end   smallint not null default 840;
+
+do $$
+begin
+  if not exists (select 1 from pg_constraint
+                 where conname = 'profiles_work_hours' and conrelid = 'public.profiles'::regclass) then
+    alter table public.profiles add constraint profiles_work_hours
+      check (work_start between 0 and 1439 and work_end between 1 and 1440 and work_start < work_end);
+  end if;
+  if not exists (select 1 from pg_constraint
+                 where conname = 'profiles_break' and conrelid = 'public.profiles'::regclass) then
+    alter table public.profiles add constraint profiles_break
+      check (break_start between 0 and 1440 and break_end between 0 and 1440 and break_start <= break_end);
+  end if;
+end;
+$$;
+
+-- PostgREST rilegge lo schema (così l'API vede subito le colonne nuove)
+notify pgrst, 'reload schema';

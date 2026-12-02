@@ -79,7 +79,7 @@ Tempo per la prima configurazione: circa 30 minuti. Servono solo il browser e un
    - Visibilità **Public**: GitHub Pages gratuito richiede un repository pubblico. Nel repository non c'è nessun dato personale e nessuna chiave segreta.
    - Clicca *Create repository*.
 2. Nella pagina del repository clicca *uploading an existing file*.
-   - Trascina **tutti i file e le cartelle** del progetto: `index.html`, `app.js`, `sync.js`, `style.css`, `config.js`, `config.example.js`, `sw.js`, `manifest.webmanifest`, `README.md` e le cartelle `icons` e `supabase`.
+   - Trascina **tutti i file e le cartelle** del progetto: `index.html`, `app.js`, `plan.js`, `sync.js`, `style.css`, `config.js`, `config.example.js`, `sw.js`, `manifest.webmanifest`, `README.md` e le cartelle `icons` e `supabase`.
    - Clicca *Commit changes*.
 3. Vai in **Settings → Pages**:
    - *Source*: *Deploy from a branch*;
@@ -137,6 +137,21 @@ Per sicurezza, ogni tanto fai *Preferenze → Copia backup JSON* e conserva il t
 
 Quando hai fatto l'accesso con la tua email (ed eventualmente con quella di prova), puoi impedire a chiunque altro di crearsi un account. In **Authentication → Sign In / Providers** disattiva **Allow new users to sign up**. Tu continui ad accedere normalmente.
 
+## 8. Aggiornamento: piano della giornata
+
+Questa versione aggiunge gli appuntamenti e l'orario di lavoro. Il database ha bisogno di alcune colonne nuove. Rispetta quest'ordine:
+
+1. **Prima il database.** In Supabase apri **SQL Editor** → *New query*.
+   - Apri il file `supabase/migrations/002_day_planner.sql`, copia tutto e incollalo nell'editor.
+   - Clicca **Run**. Deve comparire *Success*.
+   - Se lo esegui due volte non succede nulla di male.
+2. **Poi l'app.** Carica su GitHub i file nuovi, compreso `plan.js`.
+   - In `sw.js` deve esserci `const VERSION = 'v3'` e `'./plan.js'` nell'elenco `FILES`. Nei file di questa versione è già così.
+
+Se vedi **Database da aggiornare** accanto alla data, esegui la migrazione del passo 1. Le modifiche sono al sicuro sul dispositivo: partono da sole appena il database è aggiornato. Puoi anche usare *Preferenze → Sincronizza ora*.
+
+Per un'installazione nuova basta `supabase/schema.sql`: contiene già le colonne nuove.
+
 ---
 
 ## Note tecniche
@@ -144,9 +159,12 @@ Quando hai fatto l'accesso con la tua email (ed eventualmente con quella di prov
 - **Struttura:** HTML, CSS e JavaScript senza build. `@supabase/supabase-js` è fissato alla versione **2.119.0** da jsDelivr.
 - **File:**
   - `app.js`: interfaccia e logica delle viste;
+  - `plan.js`: funzioni pure senza DOM né rete (date, piano della giornata, revisione, inserimento rapido);
   - `sync.js`: accesso, cache locale, coda offline, Realtime;
   - `sw.js`: copia offline dell'app;
-  - `supabase/schema.sql`: tabelle, vincoli, RLS, trigger, Realtime.
+  - `supabase/schema.sql`: tabelle, vincoli, RLS, trigger, Realtime;
+  - `supabase/migrations/`: modifiche al database da eseguire una volta sui progetti già creati (per esempio `002_day_planner.sql`);
+  - `tests/`: test di `plan.js`. Si eseguono con `node --test tests/` (Node 22.12 o successivo). Non servono sul sito.
 - **Conflitti** (*last-writer-wins*): ogni modifica porta l'ora in cui è stata fatta sul dispositivo (`updated_at`). Il database scarta una modifica più vecchia di quella salvata e non accetta orari più avanti di 2 minuti rispetto al server. Gli scaricamenti incrementali usano invece l'ora del server (`synced_at`).
 - **Cancellazioni:** le attività eliminate sono marcate con `deleted_at`, così la cancellazione arriva anche ai dispositivi rimasti offline.
 - **Ricorrenze:** l'attività successiva ha un identificativo ricavato da quella completata. Completarla su due dispositivi produce comunque una sola riga.
