@@ -45,25 +45,32 @@
 <div class="main">
   <header class="top">
     <div><h1 id="vt">Oggi</h1><div class="sub"><span id="vd"></span><span class="sync" id="sync" role="status"><i></i><span>Collegamento…</span></span></div></div>
+    <div class="tools">
+      <button type="button" class="ibtn" id="bsearch" aria-label="Cerca" aria-expanded="false" aria-controls="search"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M15.5 15.5 21 21" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+      <button type="button" class="ibtn" id="bfilt" aria-expanded="false" aria-controls="fbar">Filtri<span id="nfilt"></span></button>
+    </div>
     <input class="search" id="search" type="search" placeholder="Cerca attività, note, persone…" aria-label="Cerca">
   </header>
+  <div class="fbar" id="fbar"></div>
   <div class="kpis" id="kpis"></div>
   <form class="add" id="add" autocomplete="off">
-    <input id="q" placeholder="Nuova attività… es. Preventivo Rossi 1h #lavoro · Riunione ven dalle 10 alle 11" aria-label="Nuova attività" maxlength="300">
+    <div class="qline">
+      <input id="q" placeholder="Nuova attività…" aria-label="Nuova attività" maxlength="300">
+      <button type="submit" class="btn go">Aggiungi</button>
+    </div>
     <div class="row">
       <select id="qa" aria-label="Area"></select>
       <input id="qd" type="date" aria-label="Data">
       <select id="qp" aria-label="Priorità"><option value="0">Priorità</option><option value="1">Bassa</option><option value="2">Media</option><option value="3">Alta</option></select>
       <button type="button" class="btn" id="qmore">Dettagli</button>
-      <button type="submit" class="btn go">Aggiungi</button>
     </div>
     <div class="hint" id="hint"></div>
   </form>
-  <div class="fbar" id="fbar"></div>
   <main id="v"></main>
 </div>
 </div>
 <nav class="tabs" id="tabs" aria-label="Viste"></nav>
+<div class="more-menu" id="moremenu" hidden></div>
 <div class="dock" id="dock" aria-hidden="true"></div>
 
 <div class="dlg" id="dlg" hidden>
